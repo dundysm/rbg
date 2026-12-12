@@ -42,6 +42,9 @@ type PortAllocator struct {
 	strategy AllocateStrategy
 	pa       PortAllocatorInterface
 	client   client.Client
+	// startPort and portRange are the configured range; portRange 0 means unknown.
+	startPort int32
+	portRange int32
 }
 
 type PortAllocatorInterface interface {
@@ -78,6 +81,15 @@ func AllocateBatch(num int32) ([]int32, error) {
 		return nil, ErrPortAllocatorDisabled
 	}
 	return portAllocator.pa.AllocateBatch(num)
+}
+
+// inAllocatorRange reports whether port lies in the configured port range, so
+// AllocateBatch can return it. It reports true when the range is unknown.
+func inAllocatorRange(port int32) bool {
+	if portAllocator == nil || portAllocator.portRange <= 0 {
+		return true
+	}
+	return port >= portAllocator.startPort && port-portAllocator.startPort < portAllocator.portRange
 }
 
 func HasPolicy(policy AllocateStrategy) bool {
@@ -120,6 +132,8 @@ func (alloc *PortAllocator) configure(client client.Client, strategy AllocateStr
 		return fmt.Errorf("failed to create port allocator instance: %w", err)
 	}
 	alloc.pa = pa
+	alloc.startPort = startPort
+	alloc.portRange = portRange
 	alloc.enabled = true
 	return nil
 }

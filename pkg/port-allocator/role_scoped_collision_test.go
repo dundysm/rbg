@@ -169,3 +169,63 @@ func (r *repeatAllocator) AllocateBatch(num int32) ([]int32, error) {
 	}
 	return ports, nil
 }
+
+func TestAllocatePodScopedPortsIgnoresReservedPortsOutsideTheRange(t *testing.T) {
+	// A one-port range: a stale reserved port the allocator can never draw
+	// must not enlarge the batch past the range.
+	random, err := newRandomAllocator(30000, 1)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 1}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{{Name: "a", Env: "A", Scope: PodScoped}},
+	}
+	annotations, err := allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{29999: {}, 30001: {}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"pod-0.a": "30000"}, annotations)
+
+	// A reserved port inside the range still keeps the batch off it.
+	_, err = allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{30000: {}})
+	require.Error(t, err)
+}
+
+func TestAllocatePortsForInstanceAllowsSamePortUnderAnotherProtocol(t *testing.T) {
+	// A one-port range: the UDP role-scoped port and the TCP pod-scoped port
+	// can only share the number, which does not conflict.
+	random, err := newRandomAllocator(30000, 1)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 1}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: RoleScoped, Protocol: corev1.ProtocolUDP},
+			{Name: "http-port", Env: "HTTP_PORT", Scope: PodScoped},
+		},
+	}
+	raw, err := json.Marshal(config)
+	require.NoError(t, err)
+	instance, _ := mixedScopeInstance(t, 1)
+	instance.Spec.Components[0].Template.Annotations[PortAllocatorAnnotationKey] = string(raw)
+
+	roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+	require.NoError(t, err)
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+	AllocatePortsForInstance(instance, set)
+
+	podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
+	assert.Equal(t, "30000", instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")])
+	assert.Equal(t, "30000", instance.Annotations[FormatPodScopedPortKey(podName, "http-port")])
+}
+
+func TestInAllocatorRange(t *testing.T) {
+	portAllocator = &PortAllocator{enabled: true, startPort: 30000, portRange: 2}
+	assert.False(t, inAllocatorRange(29999))
+	assert.True(t, inAllocatorRange(30000))
+	assert.True(t, inAllocatorRange(30001))
+	assert.False(t, inAllocatorRange(30002))
+
+	// Unknown range: keep every reserved port.
+	portAllocator = &PortAllocator{enabled: true}
+	assert.True(t, inAllocatorRange(1))
+}

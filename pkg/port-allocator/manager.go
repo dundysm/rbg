@@ -89,6 +89,17 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 		return nil, nil
 	}
 
+	// Only reserved ports the allocator can draw can collide; counting the
+	// others (say a stale annotation left after the range was narrowed) would
+	// enlarge the batch for nothing and can fail a nearly full range.
+	drawable := make(map[int32]struct{}, len(reserved))
+	for port := range reserved {
+		if inAllocatorRange(port) {
+			drawable[port] = struct{}{}
+		}
+	}
+	reserved = drawable
+
 	candidates, err := AllocateBatch(int32(len(podScopedAllocs) + len(reserved)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate pod-scoped ports: %w", err)
@@ -365,12 +376,20 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 
 		// Copy RoleScoped ports from InstanceSet annotation to Instance annotation.
 		// They are injected into every Pod of the component, so its PodScoped
-		// ports must differ from them.
+		// ports must differ from those of a protocol a PodScoped port uses; the
+		// same number under another protocol does not conflict.
+		podScopedProtocols := make(map[corev1.Protocol]struct{})
+		for _, alloc := range config.GetPodScopedAllocations() {
+			podScopedProtocols[normalizeProtocol(alloc.Protocol)] = struct{}{}
+		}
 		roleScopedPorts := make(map[int32]struct{})
 		for _, alloc := range config.GetRoleScopedAllocations() {
 			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
 			if port, exists := instanceSet.Annotations[key]; exists {
 				instance.Annotations[key] = port
+				if _, shared := podScopedProtocols[normalizeProtocol(alloc.Protocol)]; !shared {
+					continue
+				}
 				if value, err := parsePortValue(port); err == nil {
 					roleScopedPorts[int32(value)] = struct{}{}
 				}
