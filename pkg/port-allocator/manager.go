@@ -67,6 +67,19 @@ func AllocateRoleScopedPorts(config *PortAllocatorConfig, componentName string) 
 // AllocatePodScopedPorts allocates PodScoped ports and returns a map for annotation
 // The returned map uses format: <pod-name>.<port-name> -> port value (string)
 func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[string]string, error) {
+	return allocatePodScopedPorts(config, podName, nil)
+}
+
+// allocatePodScopedPorts allocates PodScoped ports that are not in reserved.
+//
+// The PodScoped and RoleScoped ports of a component are drawn in separate
+// AllocateBatch calls, and an allocator only keeps the ports of one call apart,
+// so a PodScoped port can come back equal to a RoleScoped port of the same Pod.
+// Both are injected into that Pod, and a server that listens on both fails to
+// bind. The ports are stored on the RoleInstance, so a recreated Pod gets the
+// same pair again. One batch of len(PodScoped)+len(reserved) distinct ports
+// always holds len(PodScoped) ports outside reserved; they are taken in order.
+func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserved map[int32]struct{}) (map[string]string, error) {
 	if config == nil {
 		return nil, nil
 	}
@@ -76,9 +89,24 @@ func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[st
 		return nil, nil
 	}
 
-	ports, err := AllocateBatch(int32(len(podScopedAllocs)))
+	candidates, err := AllocateBatch(int32(len(podScopedAllocs) + len(reserved)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate pod-scoped ports: %w", err)
+	}
+
+	ports := make([]int32, 0, len(podScopedAllocs))
+	for _, port := range candidates {
+		if _, taken := reserved[port]; taken {
+			continue
+		}
+		ports = append(ports, port)
+		if len(ports) == len(podScopedAllocs) {
+			break
+		}
+	}
+	if len(ports) < len(podScopedAllocs) {
+		return nil, fmt.Errorf("failed to allocate pod-scoped ports: got %d ports outside the %d role-scoped ports, need %d",
+			len(ports), len(reserved), len(podScopedAllocs))
 	}
 
 	result := make(map[string]string, len(podScopedAllocs))
@@ -335,11 +363,17 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			continue
 		}
 
-		// Copy RoleScoped ports from InstanceSet annotation to Instance annotation
+		// Copy RoleScoped ports from InstanceSet annotation to Instance annotation.
+		// They are injected into every Pod of the component, so its PodScoped
+		// ports must differ from them.
+		roleScopedPorts := make(map[int32]struct{})
 		for _, alloc := range config.GetRoleScopedAllocations() {
 			key := FormatRoleScopedPortKey(component.Name, alloc.Name)
 			if port, exists := instanceSet.Annotations[key]; exists {
 				instance.Annotations[key] = port
+				if value, err := parsePortValue(port); err == nil {
+					roleScopedPorts[int32(value)] = struct{}{}
+				}
 			}
 		}
 
@@ -348,7 +382,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 		for id := int32(0); id < size; id++ {
 			roleTemplateType := instance.GetRoleTemplateType()
 			podName := roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, roleTemplateType)
-			podAnnotations, err := AllocatePodScopedPorts(config, podName)
+			podAnnotations, err := allocatePodScopedPorts(config, podName, roleScopedPorts)
 			if err != nil {
 				continue
 			}

@@ -1,0 +1,171 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package port_allocator
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/rbgs/api/workloads/constants"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	roleinstanceutil "sigs.k8s.io/rbgs/pkg/reconciler/roleinstance/utils"
+)
+
+// replayAllocator hands out the same ports from start on every call, like a
+// random allocator that happens to draw a port an earlier call returned.
+type replayAllocator struct {
+	start int32
+	calls int
+}
+
+func (r *replayAllocator) Start(_ client.Client) error { return nil }
+
+func (r *replayAllocator) Release(_ int32) error { return nil }
+
+func (r *replayAllocator) AllocateBatch(num int32) ([]int32, error) {
+	r.calls++
+	ports := make([]int32, num)
+	for i := range ports {
+		ports[i] = r.start + int32(i)
+	}
+	return ports, nil
+}
+
+func mixedScopeInstance(t *testing.T, size int32) (*workloadsv1alpha2.RoleInstance, *PortAllocatorConfig) {
+	t.Helper()
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "dist-port", Env: "DIST_PORT", Scope: RoleScoped},
+			{Name: "http-port", Env: "HTTP_PORT", Scope: PodScoped},
+		},
+	}
+	raw, err := json.Marshal(config)
+	require.NoError(t, err)
+	instance := &workloadsv1alpha2.RoleInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "rbg-decode-0",
+			Labels: map[string]string{constants.RoleTypeLabelKey: string(constants.ComponentsTemplateType)},
+		},
+		Spec: workloadsv1alpha2.RoleInstanceSpec{
+			Components: []workloadsv1alpha2.RoleInstanceComponent{{
+				Name: "worker",
+				Size: ptr.To(size),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{PortAllocatorAnnotationKey: string(raw)},
+					},
+				},
+			}},
+		},
+	}
+	return instance, config
+}
+
+func podScopedPortsDifferFromRoleScoped(t *testing.T, instance *workloadsv1alpha2.RoleInstance, size int32) {
+	t.Helper()
+	rolePort := instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")]
+	require.NotEmpty(t, rolePort)
+	for id := int32(0); id < size; id++ {
+		podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", id, instance.GetRoleTemplateType())
+		podPort := instance.Annotations[FormatPodScopedPortKey(podName, "http-port")]
+		require.NotEmpty(t, podPort, "pod %s has no pod-scoped port", podName)
+		assert.NotEqual(t, rolePort, podPort,
+			"pod %s got its role-scoped port as a pod-scoped port; both would be bound in the same Pod", podName)
+	}
+}
+
+func TestAllocatePortsForInstanceKeepsPodScopedPortsOffRoleScopedPorts(t *testing.T) {
+	allocator := &replayAllocator{start: 30000}
+	portAllocator = &PortAllocator{enabled: true, pa: allocator}
+
+	instance, config := mixedScopeInstance(t, 2)
+	roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+	require.NoError(t, err)
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+	AllocatePortsForInstance(instance, set)
+
+	podScopedPortsDifferFromRoleScoped(t, instance, 2)
+	// One AllocateBatch call for the role-scoped ports, one per Pod.
+	assert.Equal(t, 3, allocator.calls)
+}
+
+func TestAllocatePortsForInstanceWithRandomAllocatorNeverReusesRoleScopedPort(t *testing.T) {
+	// With two ports in the range, an unrelated draw repeats the role-scoped
+	// port half of the time.
+	random, err := newRandomAllocator(30000, 2)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random}
+
+	for round := 0; round < 64; round++ {
+		instance, config := mixedScopeInstance(t, 1)
+		roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+		require.NoError(t, err)
+		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+		AllocatePortsForInstance(instance, set)
+
+		podScopedPortsDifferFromRoleScoped(t, instance, 1)
+	}
+}
+
+func TestAllocatePodScopedPortsWithoutReservedPortsAllocatesOneBatch(t *testing.T) {
+	allocator := &replayAllocator{start: 31000}
+	portAllocator = &PortAllocator{enabled: true, pa: allocator}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{
+			{Name: "a", Env: "A", Scope: PodScoped},
+			{Name: "b", Env: "B", Scope: PodScoped},
+		},
+	}
+	annotations, err := AllocatePodScopedPorts(config, "pod-0")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"pod-0.a": "31000", "pod-0.b": "31001"}, annotations)
+	assert.Equal(t, 1, allocator.calls)
+}
+
+func TestAllocatePodScopedPortsFailsWhenBatchCannotAvoidReservedPorts(t *testing.T) {
+	// A broken allocator that repeats one port cannot yield a free port.
+	portAllocator = &PortAllocator{enabled: true, pa: &repeatAllocator{port: 30000}}
+
+	config := &PortAllocatorConfig{
+		Allocations: []PortAllocation{{Name: "a", Env: "A", Scope: PodScoped}},
+	}
+	_, err := allocatePodScopedPorts(config, "pod-0", map[int32]struct{}{30000: {}})
+	require.Error(t, err)
+}
+
+type repeatAllocator struct{ port int32 }
+
+func (r *repeatAllocator) Start(_ client.Client) error { return nil }
+
+func (r *repeatAllocator) Release(_ int32) error { return nil }
+
+func (r *repeatAllocator) AllocateBatch(num int32) ([]int32, error) {
+	ports := make([]int32, num)
+	for i := range ports {
+		ports[i] = r.port
+	}
+	return ports, nil
+}
