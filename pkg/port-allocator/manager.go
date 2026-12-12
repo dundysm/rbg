@@ -17,6 +17,7 @@ limitations under the License.
 package port_allocator
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -116,7 +117,7 @@ func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserve
 		}
 	}
 	if len(ports) < len(podScopedAllocs) {
-		return nil, fmt.Errorf("failed to allocate pod-scoped ports: got %d ports outside the %d role-scoped ports, need %d",
+		return nil, fmt.Errorf("failed to allocate pod-scoped ports: got %d ports outside the %d reserved ports, need %d",
 			len(ports), len(reserved), len(podScopedAllocs))
 	}
 
@@ -359,11 +360,19 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 	return result
 }
 
-// AllocatePortsForInstance derives RoleScoped ports and allocates PodScoped ports for an instance
-func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) {
+// AllocatePortsForInstance derives RoleScoped ports and allocates PodScoped ports for an instance.
+//
+// It runs only when the instance is created and nothing retries it, so a
+// failure leaves the instance without the affected PodScoped annotations and
+// Pod creation later fails with a less specific "port not found" error. The
+// failures are returned (joined) so callers can surface the root cause; the
+// annotations that could be allocated are still set.
+func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
 	}
+
+	var errs []error
 
 	for _, component := range instance.Spec.Components {
 		if !HasPortAllocatorConfig(&component.Template) {
@@ -371,6 +380,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 		}
 		config, err := ParsePortAllocatorConfigFromTemplate(&component.Template)
 		if err != nil {
+			errs = append(errs, fmt.Errorf("component %s: %w", component.Name, err))
 			continue
 		}
 
@@ -403,6 +413,7 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			podName := roleinstanceutil.FormatComponentPodName(instance.Name, component.Name, id, roleTemplateType)
 			podAnnotations, err := allocatePodScopedPorts(config, podName, roleScopedPorts)
 			if err != nil {
+				errs = append(errs, fmt.Errorf("pod %s: %w", podName, err))
 				continue
 			}
 			for k, v := range podAnnotations {
@@ -410,4 +421,5 @@ func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instance
 			}
 		}
 	}
+	return errors.Join(errs...)
 }

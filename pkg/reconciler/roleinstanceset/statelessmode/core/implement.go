@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/apis/core/validation"
 	"k8s.io/utils/integer"
 
@@ -123,7 +124,10 @@ func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.
 	// inject spec
 	inplaceupdate.InjectVersionedRoleInstanceSpec(instance)
 
-	portallocator.AllocatePortsForInstance(instance, set)
+	if err := portallocator.AllocatePortsForInstance(instance, set); err != nil {
+		klog.ErrorS(err, "Failed to allocate ports for RoleInstance; its pods will fail port injection",
+			"roleInstance", klog.KObj(instance), "roleInstanceSet", klog.KObj(set))
+	}
 }
 
 func (c *commonControl) IsInstanceUpdatePaused(instance *workloadsv1alpha2.RoleInstance) bool {

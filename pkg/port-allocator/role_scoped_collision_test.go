@@ -103,7 +103,7 @@ func TestAllocatePortsForInstanceKeepsPodScopedPortsOffRoleScopedPorts(t *testin
 	require.NoError(t, err)
 	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
 
-	AllocatePortsForInstance(instance, set)
+	require.NoError(t, AllocatePortsForInstance(instance, set))
 
 	podScopedPortsDifferFromRoleScoped(t, instance, 2)
 	// One AllocateBatch call for the role-scoped ports, one per Pod.
@@ -123,7 +123,7 @@ func TestAllocatePortsForInstanceWithRandomAllocatorNeverReusesRoleScopedPort(t 
 		require.NoError(t, err)
 		set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
 
-		AllocatePortsForInstance(instance, set)
+		require.NoError(t, AllocatePortsForInstance(instance, set))
 
 		podScopedPortsDifferFromRoleScoped(t, instance, 1)
 	}
@@ -211,7 +211,7 @@ func TestAllocatePortsForInstanceAllowsSamePortUnderAnotherProtocol(t *testing.T
 	require.NoError(t, err)
 	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
 
-	AllocatePortsForInstance(instance, set)
+	require.NoError(t, AllocatePortsForInstance(instance, set))
 
 	podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
 	assert.Equal(t, "30000", instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")])
@@ -228,4 +228,29 @@ func TestInAllocatorRange(t *testing.T) {
 	// Unknown range: keep every reserved port.
 	portAllocator = &PortAllocator{enabled: true}
 	assert.True(t, inAllocatorRange(1))
+}
+
+func TestAllocatePortsForInstanceReturnsRangeExhaustionError(t *testing.T) {
+	// A one-port range already taken by the TCP role-scoped port leaves no
+	// port for the TCP pod-scoped one; the allocator's error must come back
+	// instead of being dropped.
+	random, err := newRandomAllocator(30000, 1)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 1}
+
+	instance, config := mixedScopeInstance(t, 1)
+	roleScoped, err := AllocateRoleScopedPorts(config, "worker")
+	require.NoError(t, err)
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: roleScoped}}
+
+	err = AllocatePortsForInstance(instance, set)
+
+	podName := roleinstanceutil.FormatComponentPodName(instance.Name, "worker", 0, instance.GetRoleTemplateType())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), podName)
+	assert.Contains(t, err.Error(), "failed to allocate pod-scoped ports")
+	// The role-scoped port is still copied; the pod-scoped one is missing.
+	assert.Equal(t, roleScoped[FormatRoleScopedPortKey("worker", "dist-port")],
+		instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")])
+	assert.NotContains(t, instance.Annotations, FormatPodScopedPortKey(podName, "http-port"))
 }

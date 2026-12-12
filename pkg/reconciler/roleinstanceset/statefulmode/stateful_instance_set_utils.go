@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -214,7 +215,10 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 		instance.Annotations[constants.RoleInplaceUpdateGracePeriodSecondsKey] = v
 	}
 
-	portallocator.AllocatePortsForInstance(instance, currentSet)
+	if err := portallocator.AllocatePortsForInstance(instance, currentSet); err != nil {
+		klog.ErrorS(err, "Failed to allocate ports for RoleInstance; its pods will fail port injection",
+			"roleInstance", klog.KObj(instance), "roleInstanceSet", klog.KObj(currentSet))
+	}
 
 	return instance
 }
