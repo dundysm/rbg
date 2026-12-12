@@ -76,8 +76,9 @@ func AllocatePodScopedPorts(config *PortAllocatorConfig, podName string) (map[st
 // The PodScoped and RoleScoped ports of a component are drawn in separate
 // AllocateBatch calls, and an allocator only keeps the ports of one call apart,
 // so a PodScoped port can come back equal to a RoleScoped port of the same Pod.
-// Both are injected into that Pod, and a server that listens on both fails to
-// bind. The ports are stored on the RoleInstance, so a recreated Pod gets the
+// Both are injected into that Pod, and when they share a protocol a server that
+// listens on both fails to bind (the same number under another protocol does
+// not conflict, so callers only reserve same-protocol ports). The ports are stored on the RoleInstance, so a recreated Pod gets the
 // same pair again. One batch of len(PodScoped)+len(reserved) distinct ports
 // always holds len(PodScoped) ports outside reserved; they are taken in order.
 func allocatePodScopedPorts(config *PortAllocatorConfig, podName string, reserved map[int32]struct{}) (map[string]string, error) {
@@ -362,11 +363,12 @@ func CollectAllPortsForInstance(instanceSetAnnotations map[string]string, compon
 
 // AllocatePortsForInstance derives RoleScoped ports and allocates PodScoped ports for an instance.
 //
-// It runs only when the instance is created and nothing retries it, so a
-// failure leaves the instance without the affected PodScoped annotations and
-// Pod creation later fails with a less specific "port not found" error. The
-// failures are returned (joined) so callers can surface the root cause; the
-// annotations that could be allocated are still set.
+// It runs only when the instance is created and nothing retries it, so an
+// instance created after a PodScoped allocation failure would lack those
+// annotations and its Pods would fail with a less specific "port not found"
+// error. Allocation and config parse failures are returned (joined) so callers
+// can fail the creation and surface the root cause; the annotations that could
+// be allocated are still set.
 func AllocatePortsForInstance(instance *workloadsv1alpha2.RoleInstance, instanceSet *workloadsv1alpha2.RoleInstanceSet) error {
 	if instance.Annotations == nil {
 		instance.Annotations = make(map[string]string)
