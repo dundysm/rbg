@@ -1,0 +1,91 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package core
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+)
+
+func newPortTestSet(t *testing.T, withPodScopedPort bool) *workloadsv1alpha2.RoleInstanceSet {
+	t.Helper()
+	component := workloadsv1alpha2.RoleInstanceComponent{
+		Name: "worker",
+		Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "nginx:1.0"}}},
+		},
+	}
+	if withPodScopedPort {
+		raw, err := json.Marshal(&portallocator.PortAllocatorConfig{
+			Allocations: []portallocator.PortAllocation{
+				{Name: "http-port", Env: "HTTP_PORT", Scope: portallocator.PodScoped},
+			},
+		})
+		require.NoError(t, err)
+		component.Template.Annotations = map[string]string{portallocator.PortAllocatorAnnotationKey: string(raw)}
+	}
+	return &workloadsv1alpha2.RoleInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "default", UID: "test-set-uid"},
+		Spec: workloadsv1alpha2.RoleInstanceSetSpec{
+			RoleInstanceTemplate: workloadsv1alpha2.RoleInstanceTemplate{
+				RoleInstanceSpec: workloadsv1alpha2.RoleInstanceSpec{
+					Components: []workloadsv1alpha2.RoleInstanceComponent{component},
+				},
+			},
+		},
+	}
+}
+
+func TestNewVersionedInstancesWithoutPortConfig(t *testing.T) {
+	set := newPortTestSet(t, false)
+
+	instances, err := New(set).NewVersionedInstances(set, set, "rev", "rev", 2, 2, []string{"a", "b"})
+
+	require.NoError(t, err)
+	require.Len(t, instances, 2)
+}
+
+// A PodScoped port allocation failure must come back to createInstances, which
+// then creates nothing; an instance created without its ports never gets them.
+func TestNewVersionedInstancesReturnsPortAllocationError(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	set := newPortTestSet(t, true)
+
+	for _, tc := range []struct {
+		name                     string
+		creations, currentCreats int
+	}{
+		{name: "current revision only", creations: 2, currentCreats: 2},
+		{name: "current and update revisions", creations: 2, currentCreats: 1},
+		{name: "update revision only", creations: 2, currentCreats: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instances, err := New(set).NewVersionedInstances(set, set, "current-rev", "update-rev",
+				tc.creations, tc.currentCreats, []string{"a", "b"})
+
+			require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+			require.Contains(t, err.Error(), "test-set-a")
+			require.Nil(t, instances)
+		})
+	}
+}

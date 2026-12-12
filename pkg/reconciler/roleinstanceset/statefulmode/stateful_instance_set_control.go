@@ -520,7 +520,11 @@ func (ssc *defaultStatefulInstanceSetControl) updateStatefulInstanceSet(
 	for ord := topo.startOrdinal; ord < topo.endOrdinal; ord++ {
 		idx := ord - topo.startOrdinal
 		if replicas[idx] == nil {
-			replicas[idx] = newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
+			instance, err := newVersionedInstance(currentSet, updateSet, currentRevision.Name, updateRevision.Name, topo.ordinal(ord), ord)
+			if err != nil {
+				return &status, err
+			}
+			replicas[idx] = instance
 		}
 	}
 	sort.Sort(descendingOrdinal(condemned))

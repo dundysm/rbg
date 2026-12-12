@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/apis/core/validation"
 	"k8s.io/utils/integer"
 
@@ -86,31 +85,41 @@ func (c *commonControl) NewVersionedInstances(currentSet, updateSet *workloadsv1
 ) ([]*workloadsv1alpha2.RoleInstance, error) {
 	var newInstances []*workloadsv1alpha2.RoleInstance
 	if expectedCreations <= expectedCurrentCreations {
-		newInstances = c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
-	} else {
-		newInstances = c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
-		newInstances = append(newInstances, c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)...)
+		return c.newVersionedInstances(currentSet, currentRevision, expectedCreations, &availableIDs)
 	}
-	return newInstances, nil
+	newInstances, err := c.newVersionedInstances(currentSet, currentRevision, expectedCurrentCreations, &availableIDs)
+	if err != nil {
+		return nil, err
+	}
+	updateInstances, err := c.newVersionedInstances(updateSet, updateRevision, expectedCreations-expectedCurrentCreations, &availableIDs)
+	if err != nil {
+		return nil, err
+	}
+	return append(newInstances, updateInstances...), nil
 }
 
-func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanceSet, revision string, replicas int, availableIDs *[]string) []*workloadsv1alpha2.RoleInstance {
+func (c *commonControl) newVersionedInstances(set *workloadsv1alpha2.RoleInstanceSet, revision string, replicas int, availableIDs *[]string) ([]*workloadsv1alpha2.RoleInstance, error) {
 	var newInstances []*workloadsv1alpha2.RoleInstance
 	for i := 0; i < replicas; i++ {
 		if len(*availableIDs) == 0 {
-			return newInstances
+			return newInstances, nil
 		}
 		id := (*availableIDs)[0]
 		*availableIDs = (*availableIDs)[1:]
 
 		instance, _ := GenInstanceFromTemplate(&set.Spec.RoleInstanceTemplate, set, metav1.NewControllerRef(set, utils.ControllerKind))
-		c.injectNewVersionedInstances(instance, set, revision, id)
+		if err := c.injectNewVersionedInstances(instance, set, revision, id); err != nil {
+			return nil, err
+		}
 		newInstances = append(newInstances, instance)
 	}
-	return newInstances
+	return newInstances, nil
 }
 
-func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet, revision string, id string) {
+// injectNewVersionedInstances fills in the instance's identity and allocates its
+// PodScoped ports. Allocation only happens at creation, so a failure is returned
+// rather than creating an instance that would never get its ports.
+func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.RoleInstance, set *workloadsv1alpha2.RoleInstanceSet, revision string, id string) error {
 	// inject metadata
 	instance.Name = generateInstanceName(set.Name, id)
 	instance.Namespace = set.Namespace
@@ -125,9 +134,9 @@ func (c *commonControl) injectNewVersionedInstances(instance *workloadsv1alpha2.
 	inplaceupdate.InjectVersionedRoleInstanceSpec(instance)
 
 	if err := portallocator.AllocatePortsForInstance(instance, set); err != nil {
-		klog.ErrorS(err, "Failed to allocate ports for RoleInstance; its pods will fail port injection",
-			"roleInstance", klog.KObj(instance), "roleInstanceSet", klog.KObj(set))
+		return fmt.Errorf("failed to allocate ports for RoleInstance %s: %w", instance.Name, err)
 	}
+	return nil
 }
 
 func (c *commonControl) IsInstanceUpdatePaused(instance *workloadsv1alpha2.RoleInstance) bool {

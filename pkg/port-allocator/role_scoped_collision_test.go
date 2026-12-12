@@ -254,3 +254,21 @@ func TestAllocatePortsForInstanceReturnsRangeExhaustionError(t *testing.T) {
 		instance.Annotations[FormatRoleScopedPortKey("worker", "dist-port")])
 	assert.NotContains(t, instance.Annotations, FormatPodScopedPortKey(podName, "http-port"))
 }
+
+func TestAllocatePortsForInstanceReturnsRoleScopedParseError(t *testing.T) {
+	// An unparsable role-scoped port value cannot be reserved; the failure must
+	// surface from allocation with the annotation key, not be skipped.
+	random, err := newRandomAllocator(30000, 100)
+	require.NoError(t, err)
+	portAllocator = &PortAllocator{enabled: true, pa: random, startPort: 30000, portRange: 100}
+
+	instance, _ := mixedScopeInstance(t, 1)
+	key := FormatRoleScopedPortKey("worker", "dist-port")
+	set := &workloadsv1alpha2.RoleInstanceSet{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{key: "not-a-port"}}}
+
+	err = AllocatePortsForInstance(instance, set)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), key)
+	assert.Contains(t, err.Error(), "component worker")
+}

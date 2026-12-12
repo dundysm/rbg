@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	"sigs.k8s.io/rbgs/api/workloads/ordinals"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
@@ -120,8 +119,11 @@ func getInstanceRevision(instance *workloadsv1alpha2.RoleInstance) string {
 	return instance.Labels[apps.ControllerRevisionHashLabelKey]
 }
 
-// newVersionedInstance creates a new Instance for set with specific revision
-func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string, ordinal, position int) *workloadsv1alpha2.RoleInstance {
+// newVersionedInstance creates a new Instance for set with specific revision.
+// It returns an error when the instance's PodScoped ports cannot be allocated:
+// allocation only happens here, so an instance created without them would never
+// get them, and failing lets the next reconcile retry the empty slot.
+func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet, currentRevision, updateRevision string, ordinal, position int) (*workloadsv1alpha2.RoleInstance, error) {
 
 	// Determine which set to use based on ordinal and update strategy
 	useUpdateRevision := false
@@ -216,11 +218,10 @@ func newVersionedInstance(currentSet, updateSet *workloadsv1alpha2.RoleInstanceS
 	}
 
 	if err := portallocator.AllocatePortsForInstance(instance, currentSet); err != nil {
-		klog.ErrorS(err, "Failed to allocate ports for RoleInstance; its pods will fail port injection",
-			"roleInstance", klog.KObj(instance), "roleInstanceSet", klog.KObj(currentSet))
+		return nil, fmt.Errorf("failed to allocate ports for RoleInstance %s: %w", instance.Name, err)
 	}
 
-	return instance
+	return instance, nil
 }
 
 // topology captures all the rolling-update sizing decisions for a single

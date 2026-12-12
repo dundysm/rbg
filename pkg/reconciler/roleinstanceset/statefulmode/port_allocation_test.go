@@ -1,0 +1,84 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package statefulmode
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	apps "k8s.io/api/apps/v1"
+	"k8s.io/utils/ptr"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	portallocator "sigs.k8s.io/rbgs/pkg/port-allocator"
+)
+
+// mustNewVersionedInstance builds an instance for tests whose templates carry no
+// port allocator config, so allocation cannot fail.
+func mustNewVersionedInstance(t testing.TB, currentSet, updateSet *workloadsv1alpha2.RoleInstanceSet,
+	currentRevision, updateRevision string, ordinal, position int) *workloadsv1alpha2.RoleInstance {
+	t.Helper()
+	instance, err := newVersionedInstance(currentSet, updateSet, currentRevision, updateRevision, ordinal, position)
+	require.NoError(t, err)
+	return instance
+}
+
+// withPodScopedPort gives the set's component a PodScoped port, which needs the
+// port allocator; it is disabled in these tests, so allocation always fails.
+func withPodScopedPort(t *testing.T, set *workloadsv1alpha2.RoleInstanceSet) {
+	t.Helper()
+	raw, err := json.Marshal(&portallocator.PortAllocatorConfig{
+		Allocations: []portallocator.PortAllocation{
+			{Name: "http-port", Env: "HTTP_PORT", Scope: portallocator.PodScoped},
+		},
+	})
+	require.NoError(t, err)
+	set.Spec.RoleInstanceTemplate.Components[0].Template.Annotations = map[string]string{
+		portallocator.PortAllocatorAnnotationKey: string(raw),
+	}
+}
+
+func TestNewVersionedInstanceReturnsPortAllocationError(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	set := newRevisionTestSet("nginx:1.0")
+	withPodScopedPort(t, set)
+
+	instance, err := newVersionedInstance(set, set, "current-rev", "update-rev", 0, 0)
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Contains(t, err.Error(), "test-set-0")
+	require.Nil(t, instance)
+}
+
+// An instance whose PodScoped ports could not be allocated must not be created:
+// allocation only runs at creation, so it would never get them. The reconcile
+// fails instead and the empty slot is retried.
+func TestUpdateStatefulInstanceSetDoesNotCreateInstanceWithoutPorts(t *testing.T) {
+	require.False(t, portallocator.IsEnabled())
+	h := newRollbackTestHarness(t, "port-alloc", 2, 0, 0)
+	withPodScopedPort(t, h.set)
+	current, err := newRevision(h.set, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	h.set.Status.CurrentRevision, h.set.Status.UpdateRevision = current.Name, current.Name
+
+	_, err = h.control.updateStatefulInstanceSet(context.Background(), h.set, current, current, 0,
+		nil, []*apps.ControllerRevision{current})
+
+	require.ErrorIs(t, err, portallocator.ErrPortAllocatorDisabled)
+	require.Empty(t, h.objects.created)
+}
